@@ -1,12 +1,17 @@
 import os
 import csv
+import argparse
 import requests
 import json
-import configparser
-from datetime import datetime, timedelta, time
+from datetime import datetime, timedelta, time, date
 from collections import defaultdict
+from zoneinfo import ZoneInfo
+from dotenv import load_dotenv
+
+LOCAL_TZ = ZoneInfo("Europe/Prague")
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(SCRIPT_DIR, '.env'))
 
 def get_access_token(client_id, client_secret):
     """Fetches the access token from the identity provider."""
@@ -86,13 +91,15 @@ def save_cumulative_state(state_path, state):
         json.dump(state, f, indent=2)
 
 
-def generate_import_csv(output_path, consumption_hourly, delivery_hourly, cumulative_state):
+def generate_import_csv(output_path, consumption_hourly, delivery_hourly, use_delta=False):
     """Aggregates 15-min data into hourly values and writes CSV for the
     Import Statistics HA plugin (klausj1/homeassistant-statistics).
 
-    Columns: statistic_id, start, unit, state, sum
-    - state: the meter reading (cumulative across all imports)
-    - sum:   cumulative total since first import (tracks growth in HA)
+    Two modes:
+    - sum mode (default): uses state/sum columns with cumulative values.
+      Works for initial imports without existing data in DB.
+    - delta mode (--delta): uses delta column with hourly changes.
+      Requires at least one existing record outside the import range.
     """
     rows = []
 
@@ -101,80 +108,115 @@ def generate_import_csv(output_path, consumption_hourly, delivery_hourly, cumula
         ("distribuce24:delivery", delivery_hourly),
     ]:
         # Group 15-min values by hour
+        # Convert UTC timestamps to local time — this naturally skips
+        # nonexistent DST hours (e.g. 02:00 on spring-forward day)
         hourly = defaultdict(float)
         for item in quarter_data:
-            ts = datetime.fromisoformat(item['timestamp'].replace('Z', '+00:00'))
-            hour_key = ts.replace(minute=0, second=0, microsecond=0)
+            ts_utc = datetime.fromisoformat(item['timestamp'].replace('Z', '+00:00'))
+            ts_local = ts_utc.astimezone(LOCAL_TZ)
+            hour_key = ts_local.replace(minute=0, second=0, microsecond=0, tzinfo=None)
             hourly[hour_key] += item['kwh']
 
-        # Continue from last known cumulative value
-        cumulative = cumulative_state.get(stat_id, 0.0)
-        for hour_key in sorted(hourly):
-            cumulative = round(cumulative + hourly[hour_key], 4)
-            rows.append({
-                "statistic_id": stat_id,
-                "start": hour_key.strftime("%Y-%m-%d %H:%M"),
-                "unit": "kWh",
-                "state": cumulative,
-                "sum": cumulative,
-            })
+        if use_delta:
+            for hour_key in sorted(hourly):
+                rows.append({
+                    "statistic_id": stat_id,
+                    "start": hour_key.strftime("%Y-%m-%d %H:%M"),
+                    "unit": "kWh",
+                    "delta": round(hourly[hour_key], 4),
+                })
+        else:
+            cumulative = 0.0
+            for hour_key in sorted(hourly):
+                cumulative = round(cumulative + hourly[hour_key], 4)
+                rows.append({
+                    "statistic_id": stat_id,
+                    "start": hour_key.strftime("%Y-%m-%d %H:%M"),
+                    "unit": "kWh",
+                    "state": cumulative,
+                    "sum": cumulative,
+                })
 
-        # Update state for next run
-        cumulative_state[stat_id] = cumulative
+    if use_delta:
+        fieldnames = ["statistic_id", "start", "unit", "delta"]
+    else:
+        fieldnames = ["statistic_id", "start", "unit", "state", "sum"]
 
     with open(output_path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["statistic_id", "start", "unit", "state", "sum"])
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
 
-    print(f"Wrote {len(rows)} hourly rows to {output_path}")
+    mode = "delta" if use_delta else "sum"
+    print(f"Wrote {len(rows)} hourly rows ({mode} mode) to {output_path}")
+
+
+def fetch_date_range(access_token, ean_code, profile, from_date, to_date):
+    """Fetches data for a date range, chunking into 30-day blocks to stay within API PageSize limits."""
+    all_data = []
+    current = from_date
+    while current <= to_date:
+        chunk_end = min(current + timedelta(days=29), to_date)
+        from_dt = datetime.combine(current, time.min).strftime('%Y-%m-%dT%H:%M:%S.000Z')
+        to_dt = datetime.combine(chunk_end, time.max).strftime('%Y-%m-%dT%H:%M:%S.999Z')
+
+        print(f"  Fetching {profile} from {current} to {chunk_end}...")
+        data = get_measured_data(access_token, ean_code, profile, from_dt, to_dt)
+        all_data.extend(process_hourly_data(data))
+
+        current = chunk_end + timedelta(days=1)
+    return all_data
 
 
 def main():
     """Main function to orchestrate the data fetching and processing."""
-    config = configparser.ConfigParser()
-    config.read(os.path.join(SCRIPT_DIR, 'config.ini'))
+    parser = argparse.ArgumentParser(description="Fetch Distribuce24 energy data")
+    parser.add_argument("--from", dest="from_date", type=str,
+                        help="Start date (YYYY-MM-DD). Defaults to D-2.")
+    parser.add_argument("--to", dest="to_date", type=str,
+                        help="End date (YYYY-MM-DD). Defaults to D-2.")
+    parser.add_argument("--delta", action="store_true",
+                        help="Use delta format (requires existing data in DB). Default is sum format.")
+    args = parser.parse_args()
 
-    try:
-        client_id = config['distribuce24']['client_id']
-        client_secret = config['distribuce24']['client_secret']
-        ean_code = config['distribuce24']['ean_code']
-    except KeyError:
-        print("Error: Make sure config.ini exists and has client_id, client_secret, and ean_code under the [distribuce24] section.")
+    client_id = os.environ.get('DISTRIBUCE24_CLIENT_ID')
+    client_secret = os.environ.get('DISTRIBUCE24_CLIENT_SECRET')
+    ean_code = os.environ.get('DISTRIBUCE24_EAN_CODE')
+
+    if not all([client_id, client_secret, ean_code]):
+        print("Error: Make sure .env exists with DISTRIBUCE24_CLIENT_ID, DISTRIBUCE24_CLIENT_SECRET, and DISTRIBUCE24_EAN_CODE.")
         return
 
     access_token = get_access_token(client_id, client_secret)
     if not access_token:
         return
 
-    # Get the date range for the day before yesterday
-    target_day = datetime.now().date() - timedelta(days=2)
-    from_datetime = datetime.combine(target_day, time.min).strftime('%Y-%m-%dT%H:%M:%S.000Z')
-    to_datetime = datetime.combine(target_day, time.max).strftime('%Y-%m-%dT%H:%M:%S.999Z')
+    # Determine date range
+    if args.from_date:
+        from_date = date.fromisoformat(args.from_date)
+    else:
+        from_date = datetime.now().date() - timedelta(days=2)
 
-    # Fetch consumption data (ICC1 - spotřeba ze sítě)
-    consumption_data = get_measured_data(access_token, ean_code, "ICC1", from_datetime, to_datetime)
-    consumption_hourly = process_hourly_data(consumption_data)
+    if args.to_date:
+        to_date = date.fromisoformat(args.to_date)
+    else:
+        to_date = from_date
 
-    # Fetch delivery data (ISC1 - dodávka do sítě)
-    delivery_data = get_measured_data(access_token, ean_code, "ISC1", from_datetime, to_datetime)
-    delivery_hourly = process_hourly_data(delivery_data)
+    print(f"Date range: {from_date} to {to_date}")
 
-    # Load cumulative state from previous runs
-    state_path = os.path.join(SCRIPT_DIR, "cumulative_state.json")
-    cumulative_state = load_cumulative_state(state_path)
+    # Fetch data (chunked for large ranges)
+    consumption_hourly = fetch_date_range(access_token, ean_code, "ICC1", from_date, to_date)
+    delivery_hourly = fetch_date_range(access_token, ean_code, "ISC1", from_date, to_date)
 
-    # Generate CSV for Import Statistics plugin (hourly aggregated)
+    # Generate CSV for Import Statistics plugin
     csv_path = os.path.join(SCRIPT_DIR, "distribuce24_import.csv")
-    generate_import_csv(csv_path, consumption_hourly, delivery_hourly, cumulative_state)
-
-    # Persist cumulative state for next run
-    save_cumulative_state(state_path, cumulative_state)
+    generate_import_csv(csv_path, consumption_hourly, delivery_hourly, use_delta=args.delta)
 
     # Save local JSON backup (raw 15-min data)
     output_data = {
         "last_updated": datetime.now().isoformat(),
-        "date": target_day.isoformat(),
+        "date_from": from_date.isoformat(),
+        "date_to": to_date.isoformat(),
         "consumption_hourly": consumption_hourly,
         "delivery_hourly": delivery_hourly,
     }
