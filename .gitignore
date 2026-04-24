@@ -3,4 +3,5 @@ config.ini
 cumulative_state.json
 distribuce24_data.json
 distribuce24_import.csv
+.claude/settings.json
 *.tgz

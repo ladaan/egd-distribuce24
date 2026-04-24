@@ -41,9 +41,11 @@ python3 distribuce24_fetcher.py --from 2025-01-01 --to 2026-04-18
 
 Copy the CSV to HA and run the import action (see [Importing into Home Assistant](#importing-into-home-assistant)).
 
-### 3. Daily updates (cron)
+### 3. Daily updates
 
-Data becomes available ~40 hours after the measurement day (D-2). After the initial import, use `--delta` for daily updates:
+Data becomes available ~40 hours after the measurement day (D-2). After the initial import, use `--delta` for daily updates. Pick the approach that matches your HA deployment:
+
+#### Option A: cron (HA in Docker / separate host)
 
 ```bash
 crontab -e
@@ -54,6 +56,32 @@ crontab -e
 ```
 
 Then add an HA automation to import the CSV 5 minutes later (see [Automated import](#automated-import)).
+
+#### Option B: HA shell_command + automation (HAOS)
+
+Trigger the script from HA itself (recommended for HAOS). Deploy the script (and its `.env`) under `/config/`, e.g. `/config/egd-distribuce24/`.
+
+Add a shell command in `configuration.yaml`:
+
+```yaml
+shell_command:
+  fetch_distribuce24: "cd /config/egd-distribuce24 && python3 distribuce24_fetcher.py --delta >> /config/egd-distribuce24/distribuce24.log 2>&1"
+```
+
+Add an automation (e.g. in `automations.yaml`) to run the fetch at 06:00:
+
+```yaml
+- alias: "Fetch Distribuce24 Data"
+  trigger:
+    - platform: time
+      at: "06:00:00"
+  action:
+    - action: shell_command.fetch_distribuce24
+```
+
+Then add the import automation 5 minutes later (see [Automated import](#automated-import)).
+
+> **Note:** In HAOS, `/homeassistant` on the host is mounted as `/config` inside the HA container. Restart HA after editing `configuration.yaml` to register the new `shell_command`.
 
 ### Command-line options
 
