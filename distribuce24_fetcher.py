@@ -61,11 +61,19 @@ def get_measured_data(access_token, ean_code, profile, from_date, to_date):
 
 def process_hourly_data(data):
     """Processes the raw API data into a list of quarter-hourly kWh values."""
-    if not data or not isinstance(data, list) or not data[0]:
+    if not data:
         return []
 
-    api_data_dict = data[0]
-    if 'data' not in api_data_dict or not api_data_dict['data']:
+    # API returns either a bare object {..., "data": [...]} (current)
+    # or a single-element list [{..., "data": [...]}] (legacy)
+    if isinstance(data, list):
+        api_data_dict = data[0] if data else None
+    elif isinstance(data, dict):
+        api_data_dict = data
+    else:
+        api_data_dict = None
+
+    if not api_data_dict or 'data' not in api_data_dict or not api_data_dict['data']:
         return []
 
     processed_data = []
